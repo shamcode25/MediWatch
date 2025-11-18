@@ -1,0 +1,112 @@
+version: "3.9"
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: mediwatch-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: mediwatch-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "29092:29092"   # external
+      - "9092:9092"     # internal
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_INTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_INTERNAL://localhost:29092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+  postgres:
+    image: postgres:15
+    container_name: mediwatch-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mediwatch
+      POSTGRES_PASSWORD: mediwatch
+      POSTGRES_DB: mediwatch
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../db/schema.sql:/docker-entrypoint-initdb.d/00-schema.sql:ro
+
+  backend:
+    build:
+      context: ../services/backend
+      dockerfile: Dockerfile
+    container_name: mediwatch-backend
+    depends_on:
+      - postgres
+    environment:
+      DATABASE_URL: postgresql+psycopg2://mediwatch:mediwatch@postgres:5432/mediwatch
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "8000:8000"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    volumes:
+      - ../services/backend:/app
+
+  frontend:
+    build:
+      context: ../services/frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: http://localhost:8000/api
+        VITE_WS_URL: ws://localhost:8000/ws/alerts
+    container_name: mediwatch-frontend
+    depends_on:
+      - backend
+    environment:
+      VITE_API_BASE_URL: http://localhost:8000/api
+      VITE_WS_URL: ws://localhost:8000/ws/alerts
+    ports:
+      - "5173:5173"
+
+  generator:
+    build:
+      context: ../services/generator
+      dockerfile: Dockerfile
+    container_name: mediwatch-generator
+    depends_on:
+      - kafka
+      - postgres
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      POSTGRES_DSN: postgresql://mediwatch:mediwatch@postgres:5432/mediwatch
+      GENERATOR_RATE_PER_SEC: 4
+    restart: unless-stopped
+
+  spark:
+    build:
+      context: ../services/streaming
+      dockerfile: Dockerfile
+    container_name: mediwatch-spark
+    depends_on:
+      - kafka
+      - postgres
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      POSTGRES_JDBC_URL: jdbc:postgresql://postgres:5432/mediwatch
+      POSTGRES_USER: mediwatch
+      POSTGRES_PASSWORD: mediwatch
+    volumes:
+      - spark_checkpoints:/opt/spark/checkpoints
+    command: ["/opt/spark/bin/spark-submit", "--master", "local[*]", "/opt/jobs/vitals_stream.py"]
+
+volumes:
+  postgres_data:
+  spark_checkpoints:
